@@ -5,6 +5,10 @@ Features are listed vertically, platforms horizontally: **macOS** (SwiftUI app i
 `windows/src/OpenBoard.Core/`), **Linux** (GTK 4 app in `linux/src/`). A shared Rust
 core (`core/`) sits underneath all three.
 
+The self-hosted web app (`web/`) isn't in the matrix: it leaves out keyboard shortcuts, connectors, and
+other desktop features on purpose, and has accounts and shared projects, which the native apps don't.
+[web/README.md](web/README.md) says what it does and doesn't have.
+
 ## How to read this matrix
 
 - ✅ — implemented in that platform's GUI

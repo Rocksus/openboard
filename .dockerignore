@@ -1,0 +1,8 @@
+# Only what the Dockerfile copies; everything else stays out of the build.
+*
+!AGENTS.md
+!core
+!web
+**/target
+**/node_modules
+web/ui/dist

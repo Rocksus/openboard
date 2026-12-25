@@ -187,6 +187,12 @@ cd openboard
 linux/install.sh
 ```
 
+## On your own server
+
+`docker compose up -d --build` runs OpenBoard as a web app, with accounts, shared projects, MCP over
+HTTP, and `openboard-cli` for other computers. It keeps its own board; the native apps don't sync with
+it. See [web/README.md](web/README.md).
+
 ## Agents
 
 ```bash
@@ -201,7 +207,7 @@ Agents use the same names and rules as the app, and archive instead of delete. T
 
 ## How it's built
 
-Three native apps share one Rust core (`core/`): models, rules, SQLite, export and import, and the
+Three native apps and a web app share one Rust core (`core/`): models, rules, SQLite, export and import, and the
 agent command.
 
 | Platform | UI | Bridge to the core |
@@ -209,6 +215,7 @@ agent command.
 | macOS | SwiftUI in `mac/` | UniFFI Swift bindings |
 | Windows | WinUI 3 in `windows/` (C#) | JSON C ABI (`core/src/ffi.rs`) |
 | Linux | GTK 4 in `linux/` (Rust) | direct crate dependency |
+| Web | Svelte in `web/ui/` | Rust server in `web/server/`, direct crate dependency |
 
 | Platform | Data file |
 | --- | --- |

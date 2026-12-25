@@ -1,0 +1,15 @@
+[package]
+name = "openboard-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "MIT"
+description = "The openboard command for an OpenBoard server"
+
+[dependencies]
+# For the command line itself, so that both commands take the same words.
+openboard-core = { path = "../../core" }
+serde_json = "1"
+# The system's certificates, so that a home server's own authority works once the system trusts it.
+ureq = { version = "3", features = ["json", "platform-verifier"] }

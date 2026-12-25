@@ -1,0 +1,27 @@
+# OpenBoard on your own server: docker compose up -d --build
+# Then open http://THIS-MACHINE:8080. Whoever opens it first makes the admin's account.
+services:
+  openboard:
+    build: .
+    image: openboard
+    container_name: openboard
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # For the names of the daily backups.
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+      # The board, the accounts, the attached files, and the backups.
+      - data:/data
+      # To link commits, mount your repositories and give a project its path there.
+      # - /home/me/code:/repos:ro
+    read_only: true
+    tmpfs:
+      # Uploads pass through here, up to 100 MB each.
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  data:
