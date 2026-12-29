@@ -23,9 +23,8 @@ A project board on your own server, for you, the people you work with, and your 
 </p>
 
 This is a fork of [igorsyrbu/openboard](https://github.com/igorsyrbu/openboard), a native project manager
-for one person on macOS, Windows, and Linux. It adds a web app with accounts and shared projects, MCP over
-HTTP, and `openboard-cli`, a client for other computers. The rules and the data format are the original's:
-the server runs the same Rust core.
+for one person on macOS, Windows, and Linux. This one is a web app with accounts and shared projects, MCP
+over HTTP, and `openboard-cli`, a client for other computers. The server runs on the original's Rust core.
 
 ## Quick start
 
@@ -55,6 +54,8 @@ The [server guide](web/README.md) covers updates, backups, HTTPS, and moving you
 - **Live.** What someone else or an agent changes shows on your board right away.
 - **Work items** with ids like `WEB-12`, types, priorities, labels, due dates, modules, links, attachments,
   and Markdown notes with checklists and highlighted code.
+- **A log on every item.** Agents and people write down what they did, what they decided and why, with
+  screenshots and files, so you can follow the work without asking.
 - **Shared projects.** Owners add people as members or owners. Everyone sees only the projects they're in.
 - **Labels belong to the board.** A new project starts with a copy of your default labels.
 - **History** of every change: what it was, what it became, and who did it, down to `claude (sam)`. Any
@@ -73,6 +74,7 @@ cargo install --path web/cli                  # needs Rust 1.91 or later
 openboard-cli login http://YOUR-SERVER:8080   # approve it in the browser
 openboard-cli projects
 openboard-cli add WEB "Fix the footer links" --label Bug
+openboard-cli log WEB-1 "Wrapped the links instead of a menu" --file ./after.png
 ```
 
 On Linux without Rust, `docker build --target cli --output . .` leaves the program in the current folder.
@@ -91,21 +93,16 @@ Or connect over HTTP, with a token from Settings › Connections:
 claude mcp add --transport http openboard http://YOUR-SERVER:8080/mcp --header "Authorization: Bearer TOKEN"
 ```
 
-Agents can list, add, edit, move, and archive work items, and claim one so that two agents never take the
-same. A token works as you, on your projects, but can't share projects or change accounts, and you can
+Agents can list, add, edit, move, and archive work items, log their progress on them, and claim one so that
+two agents never take the same. A token works as you, on your projects, but can't share projects or change accounts, and you can
 revoke it at any time. The agents' guide is the first half of [AGENTS.md](AGENTS.md).
 
 ## Native apps
 
-The macOS, Windows, and Linux apps are still here, in `mac/`, `windows/`, and `linux/`, as the original has
-them. To install one, follow the original's instructions for
-[macOS](https://github.com/igorsyrbu/openboard#macos),
-[Windows](https://github.com/igorsyrbu/openboard#windows), or
-[Linux](https://github.com/igorsyrbu/openboard#linux).
-
-They keep their own board on that computer and **don't sync with the server**. You can
-[bring that board over](web/README.md#bring-your-data-from-the-native-app) once. The web app leaves out
-connectors and most keyboard shortcuts; [FEATURE_PARITY.md](FEATURE_PARITY.md) compares the native apps.
+The macOS, Windows, and Linux apps are in the [original project](https://github.com/igorsyrbu/openboard),
+not here. They keep their own board on that computer and **don't sync with the server**. You can
+[bring that board over](web/README.md#bring-your-data-from-the-native-app) once, but not back: this
+server's board and its exports hold logs, which the native apps don't know, so they won't open them.
 
 ## How it's built
 
@@ -114,7 +111,7 @@ connectors and most keyboard shortcuts; [FEATURE_PARITY.md](FEATURE_PARITY.md) c
 | Page | `web/ui/` | Svelte 5, TypeScript |
 | Server | `web/server/` | Rust, axum |
 | `openboard-cli` | `web/cli/` | Rust |
-| Core: models, rules, SQLite, export, agent tools | `core/` | Rust, shared with the native apps |
+| Core: models, rules, SQLite, export, agent tools | `core/` | Rust |
 
 To work on it, see [web/README.md](web/README.md#working-on-it) and the second half of
 [AGENTS.md](AGENTS.md), the map of the code and its rules.

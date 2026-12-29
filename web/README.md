@@ -1,8 +1,8 @@
 # OpenBoard on your own server
 
 The same board in the browser, for you and the people you share projects with, and one address for
-your agents and your terminal. A Svelte page (`ui/`), a Rust server on the same core and the same
-SQLite file as the native apps (`server/`), and a separate client (`cli/`, the `openboard-cli` command).
+your agents and your terminal. A Svelte page (`ui/`), a Rust server on the original's core (`server/`),
+and a separate client (`cli/`, the `openboard-cli` command).
 
 ## Run it
 
@@ -16,7 +16,8 @@ Open `http://YOUR-SERVER:8080` right away: **whoever opens it first makes the ad
 that nobody can sign up without an invite link from Settings › People.
 
 The port is in `compose.yaml`; set `TZ` for the names of the daily backups. To update: `git pull`, then
-the same command.
+the same command. A new version can change the board's file so that older ones can't open it: make a backup
+first if you may want to go back.
 
 The board, the accounts, attached files, and backups are in the `data` volume. The server writes a daily
 backup beside the board, and Settings › Data makes one or downloads an export at any time. A copy of the
@@ -47,7 +48,7 @@ changes arrive as a stream. Don't open port 8080 to the internet.
    ```
 
 The first account owns every project that came along. From then on there are two boards: the native apps
-don't sync with the server.
+don't sync with the server, and can't open its board or exports, which have logs in them.
 
 ## People and projects
 
@@ -71,6 +72,7 @@ openboard-cli login http://YOUR-SERVER:8080       # opens the browser; approve t
 openboard-cli projects
 openboard-cli add WEB "Fix the footer links" --label Bug
 openboard-cli attach WEB-12 ./screenshot.png
+openboard-cli log WEB-12 "Wrapped the links instead of a menu" --file ./after.png
 ```
 
 It takes the commands in [AGENTS.md](../AGENTS.md), without those for sync and connectors, and adds
@@ -95,6 +97,20 @@ A token works as the person who made it, on the projects they have. It can't sha
 accounts, or make more tokens, and it can be revoked in Settings › Connections. History names both, like
 `claude (sam)`.
 
+## Logs
+
+Every work item has a log beside its details and history: agents write what they did and decided there, and
+so can you, with files. New entries show up live. An entry can't be edited; anyone in the project can delete
+one, with its files, and History keeps whose it was but not what it said.
+
+Agents add files by path with `openboard-cli mcp` or `openboard-cli log --file`. A client that connects
+straight over HTTP adds the entry first, then sends each file to it:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" --data-binary @after.png \
+  "http://YOUR-SERVER:8080/api/tasks/WEB-12/attachments?filename=after.png&log=ENTRY_ID"
+```
+
 ## Linked commits
 
 Mount your repositories (the commented line in `compose.yaml`) and give a project its path in the
@@ -113,7 +129,8 @@ OPENBOARD_STORE=/tmp/web/OpenBoard.sqlite OPENBOARD_LISTEN=127.0.0.1:8080 cargo 
 cd ui && npm run dev                              # the page with live reload, on that server
 ```
 
-Always set `OPENBOARD_STORE`: without it the server opens the native app's own board.
+Always set `OPENBOARD_STORE`: without it the server opens the native app's own board, and changes it so that
+the app can't open it any more.
 
 | Setting | Means | In Docker |
 | --- | --- | --- |

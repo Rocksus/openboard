@@ -71,6 +71,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Command::Refused(message) => Err(own_name(message)),
         Command::Mcp => serve_mcp(),
         Command::Tool("add_attachment", args) => attach(&args),
+        Command::Tool("add_log", args) if args["files"].is_array() => print(&log(&Client::signed_in()?, &args)?),
         Command::Tool("export_data", args) => export(&args),
         Command::Tool("import_data", _) => {
             Err("An admin imports an export file in the web app, in Settings under Data.".into())
@@ -96,15 +97,62 @@ fn print(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn attach(args: &Value) -> Result<(), String> {
-    let path = Path::new(args["path"].as_str().unwrap_or_default());
+/// A file of this machine, open, and its name.
+fn open(path: &str) -> Result<(std::fs::File, String), String> {
+    let path = Path::new(path);
     let problem = |error: std::io::Error| format!("{}: {error}", path.display());
     let file = std::fs::File::open(path).map_err(problem)?;
     if !file.metadata().map_err(problem)?.is_file() {
         return Err(format!("{} isn't a file.", path.display()));
     }
-    let name = args["filename"].as_str().map(str::to_string);
-    let name = name.or_else(|| Some(path.file_name()?.to_string_lossy().into_owned())).unwrap_or_default();
+    Ok((file, path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()))
+}
+
+/// An entry in an item's log with files of this machine: first the entry, then each file to it.
+fn log(client: &Client, args: &Value) -> Result<Value, String> {
+    let (args, files) = split_files(args)?;
+    let mut entry = client.post("/api/tool", &json!({ "tool": "add_log", "args": args }))?;
+    entry["files"] = send_files(client, &entry, files)?;
+    Ok(entry)
+}
+
+type Files = Vec<(std::fs::File, String)>;
+
+/// `add_log`'s arguments without its files, and those, open: one that can't be read stops the whole
+/// thing before anything is sent.
+fn split_files(args: &Value) -> Result<(Value, Files), String> {
+    let mut args = args.clone();
+    let paths = args.as_object_mut().and_then(|args| args.remove("files")).unwrap_or_default();
+    let paths = match &paths {
+        Value::Null => &[],
+        Value::Array(paths) => &paths[..],
+        one => std::slice::from_ref(one),
+    };
+    let files = paths.iter().map(|path| open(path.as_str().ok_or("'files' takes a list of paths.")?));
+    Ok((args, files.collect::<Result<_, String>>()?))
+}
+
+fn send_files(client: &Client, entry: &Value, files: Files) -> Result<Value, String> {
+    let task = entry["task"].as_str().unwrap_or_default();
+    let id = entry["id"].as_str().unwrap_or_default();
+    let mut sent = Vec::new();
+    for (file, name) in files {
+        let to = format!("/api/tasks/{}/attachments?filename={}&log={}", encode(task), encode(&name), encode(id));
+        // The entry is there and can't be taken back, so say so, or it's sent a second time.
+        sent.push(client.upload(&to, &file).map_err(|error| {
+            format!(
+                "The entry was added to {task}, with {} of its files, but {name} wasn't sent: {error} \
+                 Don't add the entry again: put what's missing in a new one.",
+                sent.len()
+            )
+        })?);
+    }
+    Ok(sent.into())
+}
+
+fn attach(args: &Value) -> Result<(), String> {
+    let (file, name) = open(args["path"].as_str().unwrap_or_default())?;
+    let name = args["filename"].as_str().map_or(name, str::to_string);
     let task = args["id"].as_str().unwrap_or_default();
     let to = format!("/api/tasks/{}/attachments?filename={}", encode(task), encode(&name));
     print(&Client::signed_in()?.upload(&to, &file)?)
@@ -159,7 +207,7 @@ fn serve_mcp() -> Result<(), String> {
             continue;
         }
         let answer = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => match client.mcp(&message, &mut session) {
+            Ok(message) => match forward(&client, &message, &mut session) {
                 Ok(answer) => answer,
                 // A notification gets no answer, not even that it failed.
                 Err(error) => message.get("id").map(|id| problem(id, -32000, &error)),
@@ -173,6 +221,37 @@ fn serve_mcp() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Sends a message on. `add_log`'s files are on this machine, where the server can't read them: they
+/// stay behind, and go up once the entry is there.
+fn forward(client: &Client, message: &Value, session: &mut Option<String>) -> Result<Option<Value>, String> {
+    let params = &message["params"];
+    if message["method"] != "tools/call" || params["name"] != "add_log" || params["arguments"]["files"].is_null() {
+        return client.mcp(message, session);
+    }
+    let answer = |text: String, failed: bool| {
+        let result = json!({ "content": [{ "type": "text", "text": text }], "isError": failed });
+        json!({ "jsonrpc": "2.0", "id": message["id"], "result": result })
+    };
+    let (arguments, files) = match split_files(&params["arguments"]) {
+        Ok(split) => split,
+        Err(error) => return Ok(Some(answer(error, true))),
+    };
+    let mut message = message.clone();
+    message["params"]["arguments"] = arguments;
+    let added = client.mcp(&message, session)?;
+    let result = added.as_ref().map(|added| &added["result"]);
+    let text =
+        result.filter(|result| result["isError"] == false).and_then(|result| result["content"][0]["text"].as_str());
+    let Some(mut entry) = text.and_then(|text| serde_json::from_str::<Value>(text).ok()) else { return Ok(added) };
+    Ok(Some(match send_files(client, &entry, files) {
+        Ok(sent) => {
+            entry["files"] = sent;
+            answer(serde_json::to_string_pretty(&entry).unwrap_or_default(), false)
+        }
+        Err(error) => answer(error, true),
+    }))
 }
 
 fn problem(id: &Value, code: i32, message: &str) -> Value {

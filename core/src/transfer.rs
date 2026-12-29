@@ -10,9 +10,10 @@ use crate::attachments;
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    AgentSession, Attachment, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, MAX_ATTACHMENT_BYTES, Module,
-    OutsideLink, PROJECT_COLORS, Pin, Project, TaskChange, TaskItem, TaskLabel, TaskStatus, normalize_agent,
-    normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
+    AgentSession, Attachment, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, LogEntry, MAX_ATTACHMENT_BYTES,
+    Module, OutsideLink, PROJECT_COLORS, Pin, Project, TaskChange, TaskItem, TaskLabel, TaskStatus, log_text,
+    normalize_agent, normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates,
+    validate_date,
 };
 
 const FORMAT: &str = "openboard";
@@ -20,11 +21,11 @@ const FORMAT: &str = "openboard";
 /// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
 /// version 9 the agent that holds a task, version 10 commit metadata, version 11 history actor, version 12 work item links,
 /// version 13 History outcomes and outside links, version 14 archived modules,
-/// version 15 attachment metadata (files remain in `attachments/`).
+/// version 15 attachment metadata (files remain in `attachments/`), version 16 work item logs.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 15;
+const VERSION: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
@@ -92,6 +93,9 @@ struct ExportFile {
     /// Version 15: local attachment metadata only; file bytes remain in `attachments/`.
     #[serde(default)]
     attachments: Vec<Attachment>,
+    /// Version 16: work items' logs. The files of an entry are in `attachments`, with its `log_id`.
+    #[serde(default)]
+    log: Vec<LogEntry>,
 }
 
 pub(crate) fn export(connection: &Connection) -> Result<String, CoreError> {
@@ -130,6 +134,10 @@ fn build_export_file(connection: &Connection, only: Option<&str>) -> Result<Expo
         .into_iter()
         .filter(|a| exported_task_ids.contains(a.task_id.as_str()))
         .collect();
+    let mut log = db::log_entries(connection, None)?;
+    log.retain(|entry| exported_task_ids.contains(entry.task_id.as_str()));
+    // Oldest first, so entries of the same moment keep their order on the way in.
+    log.reverse();
     Ok(ExportFile {
         format: FORMAT.into(),
         version: VERSION,
@@ -145,6 +153,7 @@ fn build_export_file(connection: &Connection, only: Option<&str>) -> Result<Expo
         links,
         outside_links,
         attachments,
+        log,
     })
 }
 
@@ -382,7 +391,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     if mode == ImportMode::Replace {
         record_replaced(&transaction, &file)?;
         transaction.execute_batch(
-            "DELETE FROM attachment; DELETE FROM outside_link; DELETE FROM item_link; DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; \
+            "DELETE FROM attachment; DELETE FROM task_log; DELETE FROM outside_link; DELETE FROM item_link; DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; \
              DELETE FROM cycle; DELETE FROM module; DELETE FROM lane; DELETE FROM project;",
         )?;
     }
@@ -521,6 +530,12 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
             db::upsert_outside_link(&transaction, &link)?;
         }
     }
+    // Before the attachments, which name the entry they came with.
+    for entry in &file.log {
+        if db::task(&transaction, &entry.task_id).is_ok() {
+            db::write_log_entry(&transaction, &LogEntry { text: log_text(&entry.text)?, ..entry.clone() })?;
+        }
+    }
     // Attachments are local-only metadata in JSON exports: drop orphans and storage_key clashes.
     for attachment in &file.attachments {
         if db::task(&transaction, &attachment.task_id).is_err() {
@@ -536,8 +551,13 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
         } else {
             attachment.mime_type.clone()
         };
+        // A file whose entry is missing, or is another item's, is the item's own.
+        let log_id = attachment
+            .log_id
+            .clone()
+            .filter(|id| db::log_entry(&transaction, id).is_ok_and(|entry| entry.task_id == attachment.task_id));
         let normalized =
-            Attachment { filename: attachment.filename.trim().to_string(), mime_type, ..attachment.clone() };
+            Attachment { filename: attachment.filename.trim().to_string(), mime_type, log_id, ..attachment.clone() };
         db::write_attachment(&transaction, &normalized)?;
     }
     transaction.commit()?;
@@ -669,6 +689,14 @@ fn validate(file: &ExportFile) -> Result<(), CoreError> {
         }
         if !task_ids.insert(task.id.as_str()) {
             return Err(CoreError::import(format!("Task id {} appears twice.", task.id)));
+        }
+    }
+    let mut log_ids = HashSet::new();
+    for entry in &file.log {
+        required_text(&entry.id, "Log entry id").map_err(as_import_error)?;
+        log_text(&entry.text).map_err(as_import_error)?;
+        if !log_ids.insert(entry.id.as_str()) {
+            return Err(CoreError::import(format!("Log entry id {} appears twice.", entry.id)));
         }
     }
     let mut attachment_ids = HashSet::new();
@@ -924,6 +952,70 @@ mod tests {
         let legacy_history = legacy_store.task_history("t1".into()).unwrap();
         assert_eq!(legacy_history.len(), 1);
         assert_eq!(legacy_history[0].actor, "");
+    }
+
+    #[test]
+    fn logs_travel_in_exports_with_their_files() {
+        let root = std::env::temp_dir().join(format!("openboard-log-transfer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        let sample = root.join("shot.png").to_string_lossy().into_owned();
+        std::fs::write(&sample, b"png").unwrap();
+        let open = |name: &str| ProjectStore::open(root.join(name).to_string_lossy().into_owned()).unwrap();
+        let source = open("src.sqlite");
+        source.set_actor("claude");
+        let mut tasks = Vec::new();
+        for name in ["Docs", "Other"] {
+            let project = source.create_project(name.into()).unwrap();
+            let todo = lane(&source, &project.id, TaskStatus::Todo).id;
+            let task = source.create_task(todo, "Read".into(), false).unwrap();
+            for text in ["First", "Second"] {
+                source.add_log_entry(task.id.clone(), text.into(), vec![sample.clone()]).unwrap();
+            }
+            tasks.push((project.id, task.id));
+        }
+        let [(docs, read), (_, other)] = [tasks[0].clone(), tasks[1].clone()];
+
+        let target = open("target/dst.sqlite");
+        target.import_json(source.export_json().unwrap(), ImportMode::Replace).unwrap();
+        for task in [&read, &other] {
+            assert_eq!(target.task_log(task.clone()).unwrap(), source.task_log(task.clone()).unwrap());
+            assert_eq!(target.attachments(task.clone()).unwrap(), source.attachments(task.clone()).unwrap());
+        }
+        // Again on top, nothing doubles; and one project's file has only its own.
+        target.import_json(source.export_json().unwrap(), ImportMode::Merge).unwrap();
+        assert_eq!(target.task_log(read.clone()).unwrap().len(), 2);
+        let one: serde_json::Value = serde_json::from_str(&source.export_project_json(docs).unwrap()).unwrap();
+        assert_eq!(one["log"].as_array().unwrap().len(), 2);
+        target.import_json(one.to_string(), ImportMode::Replace).unwrap();
+        assert!(target.task_log(other).unwrap().is_empty());
+
+        // A file from before logs, and one whose attachment names an entry that isn't in it.
+        let mut old = one.clone();
+        old.as_object_mut().unwrap().remove("log");
+        target.import_json(old.to_string(), ImportMode::Replace).unwrap();
+        assert!(target.task_log(read.clone()).unwrap().is_empty());
+        assert!(target.attachments(read.clone()).unwrap().iter().all(|file| file.log_id.is_none()));
+        assert_eq!(target.attachments(read.clone()).unwrap().len(), 2);
+
+        // An entry of an item that isn't there is dropped; a broken one refuses the file.
+        let entry = one["log"][0].clone();
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut file = one.clone();
+            change(&mut file["log"]);
+            target.import_json(file.to_string(), ImportMode::Merge)
+        };
+        with(&|log| log[0]["task_id"] = "gone".into()).unwrap();
+        for bad in [
+            with(&|log| log[0]["text"] = " ".into()),
+            with(&|log| log[0]["text"] = "x".repeat(crate::model::MAX_LOG_CHARS + 1).into()),
+            with(&|log| log[0]["id"] = "".into()),
+            with(&|log| log.as_array_mut().unwrap().push(entry.clone())),
+        ] {
+            assert!(matches!(bad, Err(CoreError::Import { .. })));
+        }
+        drop(source);
+        drop(target);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

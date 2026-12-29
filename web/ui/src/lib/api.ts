@@ -67,13 +67,18 @@ export interface User {
 export const session = () => request<{ user: User | null; setup: boolean }>('GET', '/api/session')
 export const logout = () => request<null>('POST', '/api/logout')
 
-export async function upload<T>(taskId: string, file: Blob, filename: string): Promise<T> {
-  const query = new URLSearchParams({ filename })
+/** With `log`, the file goes to that entry of the task's log. */
+export async function upload<T>(taskId: string, file: Blob, filename: string, log?: string): Promise<T> {
+  const query = new URLSearchParams(log ? { filename, log } : { filename })
   return unwrap((await send(`/api/tasks/${taskId}/attachments?${query}`, { method: 'POST', body: file })) as Answer) as T
 }
 
 export const attachmentUrl = (attachment: { task_id: string; id: string }) =>
   `/api/tasks/${attachment.task_id}/attachments/${attachment.id}`
+
+/** Whether a file can be shown in an `<img>`. An SVG is only ever downloaded (web/server/src/files.rs). */
+export const isPicture = (attachment: { mime_type: string }) =>
+  attachment.mime_type.startsWith('image/') && attachment.mime_type !== 'image/svg+xml'
 
 export interface Backups {
   folder: string

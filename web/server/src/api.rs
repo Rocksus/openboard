@@ -1,4 +1,4 @@
-//! The JSON API the page uses: the store's methods by name, as the Windows app calls them through
+//! The JSON API the page uses: the store's methods by name, through the core's
 //! `ffi.rs`, each checked against the person's projects first. A method without a rule is refused, so
 //! a new one in the core is closed until someone decides who may call it.
 
@@ -36,6 +36,7 @@ const READS: &[&str] = &[
     "suggest_project_key",
     "task",
     "task_history",
+    "task_log",
     "tasks",
 ];
 
@@ -141,9 +142,8 @@ fn permit(access: &Access, method: &str, args: &Value) -> Result<(), CoreError> 
         | "import_external" | "labels" | "lanes" | "modules" | "pins" | "project_repository" | "tasks" => {
             access.project(text(args, "project_id")?)
         }
-        "attachments" | "item_links" | "outside_links" | "set_task_labels" | "task_history" => {
-            access.thing(Thing::Task, text(args, "task_id")?)
-        }
+        "add_log_entry" | "attachments" | "item_links" | "outside_links" | "set_task_labels" | "task_history"
+        | "task_log" => access.thing(Thing::Task, text(args, "task_id")?),
         "archive_task" | "delete_task" | "move_task" | "move_task_to_swimlane" | "release_task" | "restore_task" => {
             access.thing(Thing::Task, text(args, "id")?)
         }
@@ -166,6 +166,7 @@ fn permit(access: &Access, method: &str, args: &Value) -> Result<(), CoreError> 
         },
         "move_pin" => access.thing(Thing::Pin, text(args, "id")?),
         "remove_attachment" => access.thing(Thing::Attachment, text(args, "id")?),
+        "delete_log_entry" => access.thing(Thing::LogEntry, text(args, "id")?),
         "delete_item_link" => access.thing(Thing::Link, text(args, "id")?),
         "restore_change" => access.change(text(args, "change")?),
         "delete_project" | "set_project_archived" => access.owner(text(args, "id")?),

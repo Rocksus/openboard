@@ -14,19 +14,23 @@
   import { app } from '../lib/app.svelte'
   import { stamp } from '../lib/dates'
   import { holds, kindItems, labelItems, laneItems, moduleItems, priorityItems, taskMenu } from '../lib/menus'
-  import { KIND_TITLE, PRIORITY_TITLE, type Attachment, type Change, type CommitDetails, type ItemLink, type OutsideLink, type Task } from '../lib/types'
+  import { KIND_TITLE, PRIORITY_TITLE, type Attachment, type Change, type CommitDetails, type ItemLink, type LogEntry, type OutsideLink, type Task } from '../lib/types'
   import { copy, ui } from '../lib/ui.svelte'
   import Attachments from './Attachments.svelte'
   import Glyph from './Glyph.svelte'
   import History from './History.svelte'
   import Links from './Links.svelte'
+  import Log from './Log.svelte'
   import Notes from './Notes.svelte'
   import Pick from './Pick.svelte'
 
   // Made anew for every task, so an unsaved title or note is saved to the task it was typed in.
   let { task }: { task: Task } = $props()
 
-  let tab = $state<'details' | 'history'>('details')
+  const TABS = { details: 'Details', log: 'Log', history: 'History' }
+  let tab = $state<keyof typeof TABS>('details')
+  let log = $state.raw<LogEntry[]>([])
+  let logTab = $state<ReturnType<typeof Log>>()
   let history = $state.raw<Change[]>([])
   let links = $state.raw<ItemLink[]>([])
   let outside = $state.raw<OutsideLink[]>([])
@@ -51,12 +55,13 @@
     const mine = ++run
     try {
       const args = { task_id: id }
-      const [changes, itemLinks, outsideLinks, files] = (await batch([
+      const [changes, itemLinks, outsideLinks, files, entries] = (await batch([
         { method: 'task_history', args },
         { method: 'item_links', args },
         { method: 'outside_links', args: { ...args, connector: null } },
         { method: 'attachments', args },
-      ])) as [Change[], ItemLink[], OutsideLink[], Attachment[]]
+        { method: 'task_log', args },
+      ])) as [Change[], ItemLink[], OutsideLink[], Attachment[], LogEntry[]]
       const ids = [...new Set(itemLinks.flatMap((link) => [link.source_item, link.target_item]))].filter((other) => other && other !== id)
       // The other end can be in any project.
       const found = ids.length > 0 ? ((await batch(ids.map((id) => ({ method: 'task', args: { id } })))) as (Task | null)[]) : []
@@ -65,6 +70,7 @@
       links = itemLinks
       outside = outsideLinks
       attachments = files
+      log = entries
       others = Object.fromEntries(found.filter((task) => task !== null).map((task) => [task.id, task]))
     } catch (error) {
       if (mine === run) ui.fail(error)
@@ -127,7 +133,9 @@
   function dropped(event: DragEvent) {
     event.preventDefault()
     over = false
-    void attach([...(event.dataTransfer?.files ?? [])])
+    const files = [...(event.dataTransfer?.files ?? [])]
+    if (logTab) logTab.take(files)
+    else void attach(files)
   }
 </script>
 
@@ -138,8 +146,8 @@
   ondragleave={(event) => !event.currentTarget.contains(event.relatedTarget as Node) && (over = false)} ondrop={dropped}>
   <div class="row top">
     <div class="tabs" role="tablist">
-      {#each ['details', 'history'] as const as name (name)}
-        <button role="tab" aria-selected={tab === name} class={{ on: tab === name }} onclick={() => (tab = name)}>{name === 'details' ? 'Details' : 'History'}</button>
+      {#each Object.entries(TABS) as [name, title] (name)}
+        <button role="tab" aria-selected={tab === name} class={{ on: tab === name }} onclick={() => (tab = name as keyof typeof TABS)}>{title}{#if name === 'log' && log.length > 0}{' '}<span class="number">{log.length}</span>{/if}</button>
       {/each}
     </div>
     <button class="icon" aria-label="Work item menu" aria-haspopup="menu" onclick={(event) => ui.openMenu(event, taskMenu(task))}><Ellipsis size={16} /></button>
@@ -161,6 +169,8 @@
 
     {#if tab === 'history'}
       <History {history} />
+    {:else if tab === 'log'}
+      <Log bind:this={logTab} {task} {log} {attachments} {image} />
     {:else}
       {#if holds(task)}
         <div class={['held', { orange: task.agent_session === 'blocked' }]}>
@@ -205,7 +215,7 @@
         <h2>Notes</h2>
         <Notes value={task.notes} save={(notes, from) => void app.editTask(task, { notes }, { notes: from })} {image} attach={attachImage} />
       </section>
-      <Attachments {attachments} add={attach} />
+      <Attachments attachments={attachments.filter((attachment) => !attachment.log_id)} add={attach} />
       <Links {task} {links} {outside} {others} />
       <p class="dim small times">
         Created {stamp(task.created_at)}{#if task.completed_at}<br />Completed {stamp(task.completed_at)}{/if}
@@ -219,12 +229,14 @@
   aside { display: flex; flex-direction: column; min-width: 0; min-height: 0; color: var(--side-text); color-scheme: var(--side-scheme); --border: color-mix(in srgb, currentColor 16%, transparent); }
   .over { outline: 2px dashed var(--accent); outline-offset: -5px; border-radius: 12px; }
   .top { padding: 10px 10px 6px 14px; gap: 4px; }
-  .tabs { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 2px; border-radius: 15px; background: var(--side-field); margin-right: 4px; }
+  .tabs { flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 2px; border-radius: 15px; background: var(--side-field); margin-right: 4px; }
   .tabs button { min-height: 25px; border-radius: 13px; text-align: center; font-weight: 550; }
   .tabs .on { background: var(--accent); color: white; }
+  .number { font-size: 11px; opacity: 0.7; }
   .body { flex: 1; overflow: auto; padding: 8px 16px 28px 18px; display: flex; flex-direction: column; gap: 14px; }
   .id { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; font-weight: 600; font-size: 12px; }
-  .title { width: calc(100% + 12px); margin: -10px -6px 0; padding: 4px 6px; border: 0; border-radius: 7px; background: none; resize: none; field-sizing: content; font-size: 18px !important; font-weight: 700; line-height: 1.3; }
+  /* Not squeezed by what's below it when the panel scrolls. */
+  .title { flex: none; width: calc(100% + 12px); margin: -10px -6px 0; padding: 4px 6px; border: 0; border-radius: 7px; background: none; resize: none; field-sizing: content; font-size: 18px !important; font-weight: 700; line-height: 1.3; }
   .title:hover, .title:focus { background: var(--side-field); }
   .title:focus { outline: none; }
   .held { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 11px; border-radius: 10px; background: var(--side-field); font-weight: 550; }

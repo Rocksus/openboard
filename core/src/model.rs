@@ -210,6 +210,38 @@ pub struct Attachment {
     pub mime_type: String,
     pub size_bytes: i64,
     pub created_at: i64,
+    /// The log entry it came with; `None` for a file attached to the item itself.
+    #[serde(default)]
+    pub log_id: Option<String>,
+}
+
+/// Longest text of a log entry, in characters. The log is read whole by the next agent, so anything
+/// longer goes in a file.
+pub const MAX_LOG_CHARS: usize = 20_000;
+
+/// One comment in a work item's log: what an agent or a person did, found, or decided. Its files are
+/// attachments with its id as `log_id`. An entry is never edited, so the log stays what was said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct LogEntry {
+    pub id: String,
+    pub task_id: String,
+    /// Who wrote it, named as in History.
+    #[serde(default)]
+    pub actor: String,
+    /// Markdown.
+    pub text: String,
+    pub created_at: i64,
+}
+
+pub(crate) fn log_text(value: &str) -> Result<String, CoreError> {
+    let text = required_text(value, "A log entry's text")?;
+    let length = text.chars().count();
+    if length > MAX_LOG_CHARS {
+        return Err(CoreError::invalid(format!(
+            "A log entry's text can be up to {MAX_LOG_CHARS} characters, and this has {length}. Put the rest in a file."
+        )));
+    }
+    Ok(text)
 }
 
 /// Theme colors as stored: `#RRGGBB` in upper case, at most three.

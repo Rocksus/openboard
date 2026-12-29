@@ -7,7 +7,7 @@ use crate::clock::Clock;
 use crate::error::CoreError;
 use crate::feed::{self, Target};
 use crate::model::{
-    AgentSession, Attachment, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, Module, OutsideLink,
+    AgentSession, Attachment, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, LogEntry, Module, OutsideLink,
     PROJECT_COLORS, Pin, PinKind, Project, TaskChange, TaskItem, TaskLabel, TaskStatus, suggested_key,
 };
 
@@ -38,6 +38,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     ensure_added_columns,
     ensure_module_archive_and_task_agent,
     add_attachments,
+    add_task_log,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -416,7 +417,78 @@ fn add_attachments(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
-const ATTACHMENT_COLUMNS: &str = "id, task_id, filename, storage_key, mime_type, size_bytes, created_at";
+/// Each work item's log of comments, and which entry a file came with. Like attachments, it's left
+/// out of `change_feed`. Safe to run on a store that has it already, so it can move in the list.
+fn add_task_log(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE IF NOT EXISTS task_log (
+            id          TEXT PRIMARY KEY,
+            task_id     TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+            actor       TEXT NOT NULL DEFAULT '',
+            text        TEXT NOT NULL,
+            created_at  INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS task_log_by_task ON task_log (task_id, created_at);
+        ",
+    )?;
+    add_column(conn, "attachment", "log_id", "TEXT REFERENCES task_log(id) ON DELETE CASCADE")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS attachment_by_log ON attachment (log_id);")?;
+    Ok(())
+}
+
+const LOG_COLUMNS: &str = "id, task_id, actor, text, created_at";
+
+fn log_entry_from_row(row: &Row<'_>) -> rusqlite::Result<LogEntry> {
+    Ok(LogEntry {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        actor: row.get(2)?,
+        text: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+/// Newest first; entries of the same moment in the order they were written.
+pub(crate) fn log_entries(conn: &Connection, task_id: Option<&str>) -> Result<Vec<LogEntry>, CoreError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {LOG_COLUMNS} FROM task_log
+         WHERE ?1 IS NULL OR task_id = ?1
+         ORDER BY created_at DESC, rowid DESC"
+    ))?;
+    let rows = statement.query_map([task_id], log_entry_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn log_entry(conn: &Connection, id: &str) -> Result<LogEntry, CoreError> {
+    conn.query_row(&format!("SELECT {LOG_COLUMNS} FROM task_log WHERE id = ?1"), [id], log_entry_from_row)
+        .optional()?
+        .ok_or_else(|| CoreError::not_found(id))
+}
+
+pub(crate) fn write_log_entry(conn: &Connection, entry: &LogEntry) -> Result<(), CoreError> {
+    conn.prepare_cached(&format!(
+        "INSERT INTO task_log ({LOG_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (id) DO UPDATE SET
+             task_id = excluded.task_id, actor = excluded.actor, text = excluded.text,
+             created_at = excluded.created_at"
+    ))?
+    .execute(params![entry.id, entry.task_id, entry.actor, entry.text, entry.created_at])?;
+    Ok(())
+}
+
+/// Its files' rows go with it.
+pub(crate) fn delete_log_entry(conn: &Connection, id: &str) -> Result<usize, CoreError> {
+    Ok(conn.prepare_cached("DELETE FROM task_log WHERE id = ?1")?.execute([id])?)
+}
+
+pub(crate) fn attachment_keys_for_log_entry(conn: &Connection, id: &str) -> Result<Vec<String>, CoreError> {
+    let mut statement = conn.prepare_cached("SELECT storage_key FROM attachment WHERE log_id = ?1")?;
+    let rows = statement.query_map([id], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+const ATTACHMENT_COLUMNS: &str = "id, task_id, filename, storage_key, mime_type, size_bytes, created_at, log_id";
 
 fn attachment_from_row(row: &Row<'_>) -> rusqlite::Result<Attachment> {
     Ok(Attachment {
@@ -427,6 +499,7 @@ fn attachment_from_row(row: &Row<'_>) -> rusqlite::Result<Attachment> {
         mime_type: row.get(4)?,
         size_bytes: row.get(5)?,
         created_at: row.get(6)?,
+        log_id: row.get(7)?,
     })
 }
 
@@ -472,11 +545,12 @@ pub(crate) fn attachment_keys_in_project(conn: &Connection, project_id: &str) ->
 
 pub(crate) fn write_attachment(conn: &Connection, attachment: &Attachment) -> Result<(), CoreError> {
     conn.prepare_cached(&format!(
-        "INSERT INTO attachment ({ATTACHMENT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO attachment ({ATTACHMENT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (id) DO UPDATE SET
              task_id = excluded.task_id, filename = excluded.filename,
              storage_key = excluded.storage_key, mime_type = excluded.mime_type,
-             size_bytes = excluded.size_bytes, created_at = excluded.created_at"
+             size_bytes = excluded.size_bytes, created_at = excluded.created_at,
+             log_id = excluded.log_id"
     ))?
     .execute(params![
         attachment.id,
@@ -485,7 +559,8 @@ pub(crate) fn write_attachment(conn: &Connection, attachment: &Attachment) -> Re
         attachment.storage_key,
         attachment.mime_type,
         attachment.size_bytes,
-        attachment.created_at
+        attachment.created_at,
+        attachment.log_id
     ])?;
     Ok(())
 }
