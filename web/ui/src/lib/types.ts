@@ -138,6 +138,17 @@ export interface Attachment {
   mime_type: string
   size_bytes: number
   created_at: number
+  /** The log entry it came with. */
+  log_id: string | null
+}
+
+/** A comment in a task's log, by a person (`sam`) or an agent of theirs (`claude (sam)`). */
+export interface LogEntry {
+  id: string
+  task_id: string
+  actor: string
+  text: string
+  created_at: number
 }
 
 export interface CommitDetails {

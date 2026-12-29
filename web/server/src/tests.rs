@@ -373,6 +373,8 @@ async fn nobody_reaches_a_project_that_isnt_shared_with_them() {
     sam.ok("move_task", json!({ "id": task, "lane_id": theirs.lanes[2]["id"], "index": 0 })).await;
     let upload = format!("/api/tasks/{}/attachments?filename=a.txt", task.as_str().unwrap());
     let file = site.send("POST", &upload, &[("cookie", &sam.cookie)], "secret").await.json()["ok"].clone();
+    let entry = sam.ok("add_log_entry", json!({ "task_id": task, "text": "Secret plan" })).await;
+    let upload_to_log = format!("{upload}&log={}", entry["id"].as_str().unwrap());
     let changes = sam.tool_ok("get_history", json!({ "id": "WEB-1" })).await["history"].clone();
     let change = &changes[0]["change"];
     let before = sam.get("/api/export").await.body;
@@ -396,6 +398,9 @@ async fn nobody_reaches_a_project_that_isnt_shared_with_them() {
         ("pins", json!({ "project_id": project })),
         ("project_repository", json!({ "project_id": project })),
         ("task_history", json!({ "task_id": task })),
+        ("task_log", json!({ "task_id": task })),
+        ("add_log_entry", json!({ "task_id": task, "text": "x" })),
+        ("delete_log_entry", json!({ "id": entry["id"] })),
         ("tasks", json!({ "project_id": project })),
         ("archive_task", json!({ "id": task })),
         ("restore_task", json!({ "id": task })),
@@ -491,6 +496,8 @@ async fn nobody_reaches_a_project_that_isnt_shared_with_them() {
         ("link_task", json!({ "id": "WEB-1", "kind": "blocks", "target": "GAR-1" })),
         ("unlink_task", json!({ "id": "WEB-1", "link_id": link["id"] })),
         ("unlink_task", json!({ "id": "GAR-1", "link_id": link["id"] })),
+        ("add_log", json!({ "id": "WEB-1", "text": "x" })),
+        ("get_log", json!({ "id": "WEB-1" })),
         ("list_attachments", json!({ "id": "WEB-1" })),
         ("remove_attachment", json!({ "id": "WEB-1", "attachment_id": file["id"] })),
         ("remove_attachment", json!({ "id": "GAR-1", "attachment_id": file["id"] })),
@@ -521,7 +528,10 @@ async fn nobody_reaches_a_project_that_isnt_shared_with_them() {
     ] {
         assert!(refused(&ana.get(&path).await.json()), "{path}");
     }
-    assert!(refused(&site.send("POST", &upload, &[("cookie", &ana.cookie)], "x").await.json()));
+    let mine_with_their_entry = upload_to_log.replace(task.as_str().unwrap(), mine.task["id"].as_str().unwrap());
+    for path in [&upload, &upload_to_log, &mine_with_their_entry] {
+        assert!(refused(&site.send("POST", path, &[("cookie", &ana.cookie)], "x").await.json()), "{path}");
+    }
     assert!(refused(&ana.share(&theirs, "ana", true).await));
     assert!(refused(&ana.unshare(&theirs, "ana").await));
     assert!(refused(&ana.unshare(&theirs, "sam").await));
@@ -733,6 +743,68 @@ async fn attachments_go_up_and_come_down_without_running() {
 }
 
 #[tokio::test]
+async fn a_log_is_written_by_people_and_agents_and_each_adds_files_to_their_own() {
+    let site = site();
+    let sam = site.admin().await;
+    let ana = site.invited(&sam, "ana").await;
+    let board = sam.board("Website", "WEB").await;
+    sam.share(&board, "ana", false).await;
+    let task = &board.task["id"];
+    let changes = *site.app.changes.borrow();
+
+    let bearer = format!("Bearer {}", sam.token);
+    let claude = [("authorization", bearer.as_str()), ("x-openboard-client", "claude")];
+    let add = json!({ "tool": "add_log", "args": { "id": "web-1", "text": "Chose *X*" } });
+    let entry = site.post("/api/tool", &claude, add).await.json()["ok"].clone();
+    assert_eq!((&entry["task"], &entry["actor"]), (&json!("WEB-1"), &json!("claude (sam)")));
+    assert!(*site.app.changes.borrow() > changes, "open pages hear of it");
+    let upload = |entry: &Value, name: &str| {
+        format!("/api/tasks/WEB-1/attachments?filename={name}&log={}", entry["id"].as_str().unwrap())
+    };
+    let file = site.send("POST", &upload(&entry, "a.png"), &claude, "png").await.json()["ok"].clone();
+    assert_eq!(file["log_id"], entry["id"]);
+
+    // Another client of the same person may; another person, or a name made to look like Sam's, may not.
+    let codex = [("authorization", bearer.as_str()), ("x-openboard-client", "codex")];
+    assert_eq!(site.send("POST", &upload(&entry, "b.txt"), &codex, "x").await.status, 200);
+    let hers = format!("Bearer {}", ana.token);
+    let posing = [("authorization", hers.as_str()), ("x-openboard-client", "claude (sam)")];
+    assert_eq!(site.send("POST", &upload(&entry, "c.txt"), &posing, "x").await.status, 400);
+    assert_eq!(site.send("POST", &upload(&json!({ "id": "none" }), "c.txt"), &claude, "x").await.status, 404);
+
+    // A path would be one on the server.
+    for files in [json!(["/etc/passwd"]), json!("/etc/passwd"), json!([1])] {
+        let answer = sam.tool("add_log", json!({ "id": "WEB-1", "text": "x", "files": files })).await;
+        assert!(answer["error"]["message"].as_str().unwrap().contains("openboard-cli log"), "{answer}");
+    }
+    let with_path = json!({ "task_id": task, "text": "From the page", "files": ["/etc/passwd"] });
+    let theirs = ana.ok("add_log_entry", with_path).await;
+    assert_eq!(theirs["actor"], "ana");
+    let page = ("cookie", ana.cookie.as_str());
+    assert_eq!(site.send("POST", &upload(&theirs, "d.txt"), &[page], "x").await.status, 200);
+    assert_eq!(ana.ok("attachments", json!({ "task_id": task })).await.as_array().unwrap().len(), 3);
+
+    // Tools get addresses they can fetch, wherever a file shows.
+    let log = sam.tool_ok("get_log", json!({ "id": "WEB-1" })).await;
+    let shown = sam.tool_ok("get_task", json!({ "id": "WEB-1" })).await;
+    assert_eq!((&log["total"], &shown["log_total"]), (&json!(2), &json!(2)));
+    assert!(log.get("attachments").is_none(), "{log}");
+    for answer in [&log, &shown] {
+        let file = &answer["log"][1]["files"][0];
+        assert!(file.get("path").is_none(), "{answer}");
+        assert_eq!(site.send("GET", file["download"].as_str().unwrap(), &claude, "").await.body, b"png");
+    }
+    let found = sam.tool_ok("search_tasks", json!({ "query": "task" })).await;
+    assert!(found[0].get("log").is_none() && found[0].get("log_total").is_none(), "{found}");
+
+    // A person can delete an entry, a tool can't.
+    assert!(refused(&sam.tool("delete_log_entry", json!({ "id": entry["id"] })).await));
+    sam.ok("delete_log_entry", json!({ "id": entry["id"] })).await;
+    assert_eq!(sam.ok("task_log", json!({ "task_id": task })).await.as_array().unwrap().len(), 1);
+    assert_eq!(sam.ok("attachments", json!({ "task_id": task })).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn agents_work_over_http_under_their_own_name() {
     let site = site();
     let sam = site.admin().await;
@@ -755,6 +827,7 @@ async fn agents_work_over_http_under_their_own_name() {
     let names: Vec<&str> =
         tools["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
     assert!(names.contains(&"claim_task") && !names.contains(&"add_attachment"), "{names:?}");
+    assert!(names.contains(&"add_log") && names.contains(&"get_log"), "{names:?}");
     let run = async |name: &str, arguments: Value| {
         let call = request(2, "tools/call", json!({ "name": name, "arguments": arguments }));
         site.post("/mcp", &session, call).await.json()["result"].clone()
@@ -764,6 +837,9 @@ async fn agents_work_over_http_under_their_own_name() {
         ("delete_task", json!({ "id": "WEB-1" })),
         ("update_project", json!({ "project": "WEB", "name": "x" })),
         ("release_task", json!({ "id": "WEB-1" })),
+        ("add_log", json!({ "id": "WEB-1" })),
+        ("add_log", json!({ "id": "WEB-1", "text": "x", "files": ["/etc/passwd"] })),
+        ("add_log", json!({ "id": "GAR-1", "text": "x" })),
         ("get_task", json!({ "id": "GAR-1" })),
         ("update_task", json!({ "id": "GAR-1", "title": "x" })),
     ] {

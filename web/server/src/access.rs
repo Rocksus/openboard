@@ -19,6 +19,7 @@ pub enum Thing {
     Module,
     Pin,
     Attachment,
+    LogEntry,
     /// A link counts as its source's; whoever sees the other end sees it there too.
     Link,
 }
@@ -53,6 +54,7 @@ impl Trace {
             Thing::Attachment => {
                 "SELECT t.project_id FROM attachment a JOIN task t ON t.id = a.task_id WHERE a.id = ?1"
             }
+            Thing::LogEntry => "SELECT t.project_id FROM task_log l JOIN task t ON t.id = l.task_id WHERE l.id = ?1",
             Thing::Link => {
                 "SELECT t.project_id FROM item_link l JOIN task t ON t.id IN (l.source_item, l.target_item) WHERE l.id = ?1"
             }

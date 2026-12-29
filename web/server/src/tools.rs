@@ -42,6 +42,11 @@ pub fn actor(client: &str, user: &User) -> String {
     format!("{} ({})", if client.is_empty() { "agent" } else { client }, user.name)
 }
 
+/// Whether something under this name in History or a log is this person's, by hand or through a client.
+pub fn wrote(user: &User, actor: &str) -> bool {
+    actor == user.name || actor.ends_with(&format!(" ({})", user.name))
+}
+
 pub fn run(
     app: &Server,
     user: &User,
@@ -82,12 +87,25 @@ pub fn run(
             json!({ "project": project.key, "imported": imported })
         }
 
-        "get_task" | "list_attachments" => {
+        "get_task" | "list_attachments" | "get_log" => {
             let name = access.task_name(text(&args, "id")?)?;
             args.insert("id".into(), json!(name));
             let mut answer = agent::call(&store, tool, &Value::Object(args))?;
             for_client(&access, &name, &mut answer);
             return Ok(answer);
+        }
+        "add_log" => {
+            // The core would read them from this machine's disk.
+            if args.remove("files").is_some_and(|files| !files.is_null() && files != json!([])) {
+                return Err(invalid(
+                    "This server can't read files on your machine. Send the entry and its files with \
+                     `openboard-cli log WEB-12 \"TEXT\" --file PATH`. Or add the entry without files, then POST each \
+                     file's bytes to /api/tasks/WEB-12/attachments?filename=NAME&log=ENTRY_ID with your token.",
+                ));
+            }
+            let name = access.task_name(text(&args, "id")?)?;
+            args.insert("id".into(), json!(name));
+            agent::call(&store, tool, &Value::Object(args))?
         }
         "update_task" | "claim_task" | "release_task" | "archive_task" | "restore_task" | "unlink_task"
         | "remove_attachment" | "delete_task" => {
@@ -160,7 +178,17 @@ fn search(access: &Access, store: &Arc<ProjectStore>, args: &Map<String, Value>)
         let id = format!("{}-{}", project.key, task.number);
         let Value::Object(mut item) = agent::call(store, "get_task", &json!({ "id": id }))? else { continue };
         // As the core's own search answers: short, and saying whether there is more to read.
-        for long in ["notes", "history", "links", "outside_links", "attachments", "created_at", "completed_at"] {
+        for long in [
+            "notes",
+            "history",
+            "links",
+            "outside_links",
+            "attachments",
+            "log",
+            "log_total",
+            "created_at",
+            "completed_at",
+        ] {
             item.remove(long);
         }
         if !task.notes.is_empty() {
@@ -200,13 +228,18 @@ fn for_client(access: &Access, name: &str, answer: &mut Value) {
             link["kind"] == "evidence" || link["target"].as_str().is_some_and(|target| access.task_name(target).is_ok())
         });
     }
-    let files = if answer.is_array() { Some(answer) } else { answer.get_mut("attachments") };
-    for file in files.and_then(Value::as_array_mut).into_iter().flatten() {
-        if let Some(file) = file.as_object_mut() {
-            file.remove("path");
-            let id = file.get("id").and_then(Value::as_str).unwrap_or_default();
-            file.insert("download".into(), json!(format!("/api/tasks/{name}/attachments/{id}")));
-        }
+    for entry in answer.get_mut("log").and_then(Value::as_array_mut).into_iter().flatten() {
+        downloads(name, entry.get_mut("files"));
+    }
+    downloads(name, if answer.is_array() { Some(answer) } else { answer.get_mut("attachments") });
+}
+
+fn downloads(name: &str, files: Option<&mut Value>) {
+    let files = files.and_then(Value::as_array_mut).into_iter().flatten();
+    for file in files.filter_map(Value::as_object_mut) {
+        file.remove("path");
+        let id = file.get("id").and_then(Value::as_str).unwrap_or_default();
+        file.insert("download".into(), json!(format!("/api/tasks/{name}/attachments/{id}")));
     }
 }
 

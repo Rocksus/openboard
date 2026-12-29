@@ -145,6 +145,20 @@ fn works_on_a_server_as_openboard_does_on_a_file() {
     server.ok(&["download", "WEB-1", id, "copy.txt"]);
     assert!(server.folder.join("copy.txt").exists());
 
+    // The log, with files of this machine. One that isn't there stops the entry too.
+    let plain = server.ok(&["log", "WEB-1", "Started"]);
+    assert_eq!((&plain["actor"], &plain["files"]), (&json!("cli (sam)"), &json!([])));
+    assert!(server.refused(&["log", "WEB-1", "x", "--file", "a b.txt", "--file", "none.txt"]).contains("none.txt"));
+    assert!(server.refused(&["log", "WEB-9", "x", "--file", "a b.txt"]).contains("WEB-9"));
+    let entry = server.ok(&["log", "WEB-1", "Chose", "X", "--file", "a b.txt", "--file", "copy.txt"]);
+    assert_eq!((&entry["text"], entry["files"].as_array().unwrap().len()), (&json!("Chose X"), 2));
+    let log = server.ok(&["logs", "WEB-1"]);
+    assert_eq!((&log["total"], &log["log"][0]["files"][0]["filename"]), (&json!(2), &json!("a b.txt")));
+    let id = log["log"][0]["files"][0]["id"].as_str().unwrap();
+    server.ok(&["download", "WEB-1", id, "from-log.txt"]);
+    assert_eq!(std::fs::read_to_string(server.folder.join("from-log.txt")).unwrap(), "hello");
+    assert!(server.refused(&["detach", "WEB-1", id]).contains("part of a log entry"));
+
     server.ok(&["export", "web.json", "--project", "WEB"]);
     let exported: Value =
         serde_json::from_str(&std::fs::read_to_string(server.folder.join("web.json")).unwrap()).unwrap();
@@ -183,20 +197,37 @@ fn an_agent_here_works_there_through_mcp() {
     let call = |id: u32, name: &str, arguments: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } });
     let mut input = bridge.stdin.take().unwrap();
     let start = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude" } } });
+        "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude é" } } });
     writeln!(input, "{start}").unwrap();
     writeln!(input, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).unwrap();
     writeln!(input, "not json").unwrap();
     writeln!(input, "{}", call(2, "update_task", json!({ "id": "WEB-1", "title": "Written" }))).unwrap();
     writeln!(input, "{}", call(3, "get_task", json!({ "id": "WEB-9" }))).unwrap();
+    std::fs::write(server.folder.join("shot.png"), "png").unwrap();
+    let logged =
+        |id: u32, task: &str, file: &str| call(id, "add_log", json!({ "id": task, "text": "See", "files": [file] }));
+    writeln!(input, "{}", logged(4, "WEB-1", "shot.png")).unwrap();
+    writeln!(input, "{}", logged(5, "WEB-1", "none.png")).unwrap();
+    writeln!(input, "{}", logged(6, "WEB-9", "shot.png")).unwrap();
     drop(input);
     let output = String::from_utf8(bridge.wait_with_output().unwrap().stdout).unwrap();
     let answers: Vec<Value> = output.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(answers.len(), 4, "{output}");
+    assert_eq!(answers.len(), 7, "{output}");
     assert_eq!(answers[0]["result"]["serverInfo"]["name"], "openboard");
     assert_eq!(answers[1]["error"]["code"], -32700);
     assert_eq!((&answers[2]["id"], &answers[2]["result"]["isError"]), (&json!(2), &json!(false)));
     assert_eq!(answers[3]["result"]["isError"], true);
-    let history = server.ok(&["history", "WEB-1", "--actor", "claude (sam)"]);
+    let history = server.ok(&["history", "WEB-1", "--actor", "claude é (sam)"]);
     assert_eq!(history["history"][0]["to"], "Written");
+
+    // An agent's files are on this machine: the bridge sends them after the entry.
+    assert_eq!((&answers[4]["id"], &answers[4]["result"]["isError"]), (&json!(4), &json!(false)), "{output}");
+    let entry: Value = serde_json::from_str(answers[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&entry["actor"], &entry["files"][0]["filename"]), (&json!("claude é (sam)"), &json!("shot.png")));
+    for (answer, says) in [(&answers[5], "none.png"), (&answers[6], "WEB-9")] {
+        assert_eq!(answer["result"]["isError"], true);
+        assert!(answer["result"]["content"][0]["text"].as_str().unwrap().contains(says), "{answer}");
+    }
+    let log = server.ok(&["logs", "WEB-1"]);
+    assert_eq!((&log["total"], log["log"][0]["files"].as_array().unwrap().len()), (&json!(1), 1), "{log}");
 }

@@ -1,8 +1,8 @@
-//! The C ABI the Windows app (C#, `windows/src/OpenBoard.Core/Native.cs`) uses to reach the store.
+//! The store's methods by name, with JSON in and out. The web server runs [`call`] for its page.
 //!
-//! The Swift app goes through UniFFI. C# has no UniFFI generator that keeps up with it, so this is a
-//! small, fixed C surface instead, with JSON as the wire format: every model already serializes with
-//! serde, so a new store method needs one line in [`dispatch`] and nothing else changes shape.
+//! Every model already serializes with serde, so a new store method needs one line in [`dispatch`]
+//! and nothing else changes shape. Around it is a small, fixed C ABI, which the original's Windows
+//! app uses.
 //!
 //! Safety rules, kept by every function here:
 //! - No panic crosses the boundary: each entry point runs inside `catch_unwind` and reports a panic
@@ -252,6 +252,10 @@ fn dispatch(store: &ProjectStore, method: &str, args: &Value) -> Result<Result<V
         }
         "remove_attachment" => to_json(store.remove_attachment(a.get("id")?)),
         "attachment_path" => to_json(store.attachment_path(a.get("id")?)),
+        "task_log" => to_json(store.task_log(a.get("task_id")?)),
+        // Text only: this is what the web app's page calls, where a path would be one on the server.
+        "add_log_entry" => to_json(store.add_log_entry(a.get("task_id")?, a.get("text")?, Vec::new())),
+        "delete_log_entry" => to_json(store.delete_log_entry(a.get("id")?)),
         "outside_links" => to_json(store.outside_links(a.get("task_id")?, a.get("connector")?)),
         "outside_link" => to_json(store.outside_link(a.get("connector")?, a.get("outside_id")?)),
         "connect_task" => to_json(store.connect_task(

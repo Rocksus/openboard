@@ -9,10 +9,10 @@ use crate::attachments::{self, AttachmentCopies};
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    AgentSession, Attachment, Cycle, ItemLink, Lane, LinkKind, Module, NewProject, OutsideLink, PROJECT_COLORS, Pin,
-    PinKind, Priority, Project, SwimlaneMove, TaskChange, TaskItem, TaskKind, TaskLabel, TaskStatus, normalize_agent,
-    normalize_claim_key, normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates,
-    validate_date,
+    AgentSession, Attachment, Cycle, ItemLink, Lane, LinkKind, LogEntry, Module, NewProject, OutsideLink,
+    PROJECT_COLORS, Pin, PinKind, Priority, Project, SwimlaneMove, TaskChange, TaskItem, TaskKind, TaskLabel,
+    TaskStatus, log_text, normalize_agent, normalize_claim_key, normalized_key, normalized_theme_colors, required_text,
+    suggested_key, validate_cycle_dates, validate_date,
 };
 use crate::search::{SearchIndex, SearchResults};
 use crate::transfer::{self, BundleSummary, ImportMode, ImportSummary};
@@ -1007,38 +1007,82 @@ impl ProjectStore {
         source_path: String,
         filename: Option<String>,
     ) -> Result<Attachment, CoreError> {
-        let dir = attachments::require_dir(self.attachments_dir.as_deref())?.to_path_buf();
-        let display_name = attachments::resolve_display_name(&source_path, filename.as_deref())?;
-        attachments::validate_source(&source_path)?;
-        {
-            let connection = self.connection();
-            db::task(&connection, &task_id)?;
+        db::task(&self.connection(), &task_id)?;
+        let file = self.copy_in(&task_id, None, &source_path, filename.as_deref())?;
+        self.keep_copies(std::slice::from_ref(&file), |transaction| {
+            db::task(transaction, &task_id)?;
+            db::write_attachment(transaction, &file)?;
+            record(transaction, &task_id, "attachments", "", &file.filename, &self.current_actor())
+        })?;
+        Ok(file)
+    }
+
+    /// The log of `task_id`, newest first. The files of its entries are among `attachments`.
+    pub fn task_log(&self, task_id: String) -> Result<Vec<LogEntry>, CoreError> {
+        db::log_entries(&self.connection(), Some(&task_id))
+    }
+
+    /// Adds a comment to the log of `task_id` under the actor's name, with copies of `files` (paths
+    /// on this machine): all of it, or nothing when one of them can't be copied.
+    pub fn add_log_entry(&self, task_id: String, text: String, files: Vec<String>) -> Result<LogEntry, CoreError> {
+        let text = log_text(&text)?;
+        db::task(&self.connection(), &task_id)?;
+        let id = db::new_id();
+        let mut copies = Vec::new();
+        for path in &files {
+            match self.copy_in(&task_id, Some(&id), path, None) {
+                Ok(copy) => copies.push(copy),
+                Err(error) => {
+                    self.drop_copies(&copies);
+                    return Err(error);
+                }
+            }
         }
-        let storage_key = attachments::make_storage_key(&display_name, &source_path);
-        let mime_type = attachments::mime_type_for(&display_name, &storage_key).to_string();
-        let size_bytes = attachments::copy_into_store(&dir, &source_path, &storage_key)?;
-        let write_result = (|| -> Result<Attachment, CoreError> {
+        let entry = LogEntry { id, task_id, actor: self.current_actor(), text, created_at: db::now_millis() };
+        for (place, copy) in copies.iter_mut().enumerate() {
+            // Attachments are listed by time: a millisecond apart, they stay in the order given.
+            copy.created_at = entry.created_at + place as i64;
+        }
+        self.keep_copies(&copies, |transaction| {
+            db::task(transaction, &entry.task_id)?;
+            db::write_log_entry(transaction, &entry)?;
+            copies.iter().try_for_each(|copy| db::write_attachment(transaction, copy))
+        })?;
+        Ok(entry)
+    }
+
+    /// Adds a file to a log entry that's there already, for files that arrive after it, as uploads do.
+    pub fn add_log_file(
+        &self,
+        log_id: String,
+        source_path: String,
+        filename: Option<String>,
+    ) -> Result<Attachment, CoreError> {
+        let task_id = db::log_entry(&self.connection(), &log_id)?.task_id;
+        let file = self.copy_in(&task_id, Some(&log_id), &source_path, filename.as_deref())?;
+        self.keep_copies(std::slice::from_ref(&file), |transaction| {
+            db::log_entry(transaction, &log_id)?;
+            db::write_attachment(transaction, &file)
+        })?;
+        Ok(file)
+    }
+
+    /// Deletes a log entry and its files. History keeps that someone did and whose it was, but not
+    /// the text: it may be deleted because it shouldn't have been written down.
+    pub fn delete_log_entry(&self, id: String) -> Result<(), CoreError> {
+        let keys = {
             let mut connection = self.connection();
             let transaction = db::write(&mut connection)?;
-            db::task(&transaction, &task_id)?;
-            let attachment = Attachment {
-                id: db::new_id(),
-                task_id: task_id.clone(),
-                filename: display_name,
-                storage_key: storage_key.clone(),
-                mime_type,
-                size_bytes,
-                created_at: db::now_millis(),
-            };
-            db::write_attachment(&transaction, &attachment)?;
-            record(&transaction, &task_id, "attachments", "", &attachment.filename, &self.current_actor())?;
+            let entry = db::log_entry(&transaction, &id)?;
+            let keys = db::attachment_keys_for_log_entry(&transaction, &id)?;
+            db::delete_log_entry(&transaction, &id)?;
+            let author = if entry.actor.is_empty() { "the app" } else { &entry.actor };
+            record(&transaction, &entry.task_id, "log", &format!("Entry by {author}"), "", &self.current_actor())?;
             transaction.commit()?;
-            Ok(attachment)
-        })();
-        if write_result.is_err() {
-            attachments::remove_file_best_effort(Some(&dir), &storage_key);
-        }
-        write_result
+            keys
+        };
+        attachments::remove_files_best_effort(self.attachments_dir.as_deref(), &keys);
+        Ok(())
     }
 
     /// Removes an attachment's metadata, records it in history, and deletes its file after commit.
@@ -1389,6 +1433,55 @@ impl ProjectStore {
         }
         tx.commit()?;
         Ok(saved)
+    }
+
+    /// Copies a file into `attachments/` and describes it; `keep_copies` then writes it down.
+    fn copy_in(
+        &self,
+        task_id: &str,
+        log_id: Option<&str>,
+        source_path: &str,
+        filename: Option<&str>,
+    ) -> Result<Attachment, CoreError> {
+        let dir = attachments::require_dir(self.attachments_dir.as_deref())?;
+        let filename = attachments::resolve_display_name(source_path, filename)?;
+        attachments::validate_source(source_path)?;
+        let storage_key = attachments::make_storage_key(&filename, source_path);
+        let mime_type = attachments::mime_type_for(&filename, &storage_key).to_string();
+        let size_bytes = attachments::copy_into_store(dir, source_path, &storage_key)?;
+        Ok(Attachment {
+            id: db::new_id(),
+            task_id: task_id.to_string(),
+            filename,
+            storage_key,
+            mime_type,
+            size_bytes,
+            created_at: db::now_millis(),
+            log_id: log_id.map(str::to_string),
+        })
+    }
+
+    /// Runs `write` in a transaction, and deletes the copies when it fails.
+    fn keep_copies(
+        &self,
+        copies: &[Attachment],
+        write: impl FnOnce(&Connection) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let written = (|| {
+            let mut connection = self.connection();
+            let transaction = db::write(&mut connection)?;
+            write(&transaction)?;
+            transaction.commit()
+        })();
+        if written.is_err() {
+            self.drop_copies(copies);
+        }
+        written
+    }
+
+    fn drop_copies(&self, copies: &[Attachment]) {
+        let keys: Vec<String> = copies.iter().map(|copy| copy.storage_key.clone()).collect();
+        attachments::remove_files_best_effort(self.attachments_dir.as_deref(), &keys);
     }
 
     /// The file name of every attachment, archived items' too.
@@ -3744,6 +3837,102 @@ mod tests {
         assert!(a3_path.exists());
         assert_eq!(store.attachments(t3.id).unwrap().len(), 1);
 
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn log_entries_keep_their_files_and_go_whole() {
+        let root = std::env::temp_dir().join(format!("openboard-log-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        std::fs::write(root.join("before.png"), b"1").unwrap();
+        std::fs::write(root.join("after.png"), b"2").unwrap();
+        let store = ProjectStore::open(path("OpenBoard.sqlite")).unwrap();
+        let kept_files = || std::fs::read_dir(root.join("attachments")).map_or(0, Iterator::count);
+        let project = store.create_project("Web".into()).unwrap();
+        let task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Task".into(), false).unwrap();
+        let own = store.add_attachment(task.id.clone(), path("before.png"), None).unwrap();
+        assert_eq!(own.log_id, None);
+        let feed = store.latest_change().unwrap();
+        let history = store.task_history(task.id.clone()).unwrap().len();
+
+        store.set_actor("claude");
+        let first = store.add_log_entry(task.id.clone(), "  Chose *X*  ".into(), Vec::new()).unwrap();
+        assert_eq!((first.actor.as_str(), first.text.as_str()), ("claude", "Chose *X*"));
+        store.set_actor("codex");
+        let files = vec![path("before.png"), path("after.png")];
+        let second = store.add_log_entry(task.id.clone(), "Done".into(), files).unwrap();
+        let ids = |log: Vec<LogEntry>| log.into_iter().map(|entry| entry.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.task_log(task.id.clone()).unwrap()), [second.id.clone(), first.id.clone()]);
+        let of_second = || {
+            let mut files = store.attachments(task.id.clone()).unwrap();
+            files.retain(|file| file.log_id.as_ref() == Some(&second.id));
+            files.into_iter().map(|file| file.filename).collect::<Vec<_>>()
+        };
+        assert_eq!(of_second(), ["before.png", "after.png"]);
+        // The log is no edit of the item: History and the change feed don't repeat it.
+        assert_eq!(store.task_history(task.id.clone()).unwrap().len(), history);
+        assert_eq!(store.latest_change().unwrap(), feed);
+
+        // Nothing is left behind by an entry that's refused.
+        let before = kept_files();
+        for (text, files) in [
+            (" ".to_string(), Vec::new()),
+            ("x".repeat(crate::model::MAX_LOG_CHARS + 1), Vec::new()),
+            ("x".into(), vec![path("after.png"), path("missing.png")]),
+        ] {
+            assert!(store.add_log_entry(task.id.clone(), text, files).is_err());
+        }
+        assert!(store.add_log_entry("none".into(), "x".into(), vec![path("after.png")]).is_err());
+        assert!(store.add_log_file("none".into(), path("after.png"), None).is_err());
+        assert_eq!((store.task_log(task.id.clone()).unwrap().len(), kept_files()), (2, before));
+        store.add_log_entry(task.id.clone(), "é".repeat(crate::model::MAX_LOG_CHARS), Vec::new()).unwrap();
+
+        // A file that arrives later, as an upload does.
+        let late = store.add_log_file(first.id.clone(), path("after.png"), Some("late.png".into())).unwrap();
+        assert_eq!((late.log_id.as_ref(), late.task_id.as_str()), (Some(&first.id), task.id.as_str()));
+
+        // Taking back a deleted label builds the project again: the log and its files are still there.
+        let after = store.latest_change().unwrap();
+        let label = store.create_label(project.id.clone(), "Temp".into(), "blue".into()).unwrap();
+        store.delete_label(label.id).unwrap();
+        let log = store.task_log(task.id.clone()).unwrap();
+        let attached = store.attachments(task.id.clone()).unwrap();
+        store.discard_changes(after).unwrap();
+        assert_eq!(store.task_log(task.id.clone()).unwrap(), log);
+        assert_eq!(store.attachments(task.id.clone()).unwrap(), attached);
+
+        // Deleting an entry takes its files, not the item's own, and History doesn't keep the text.
+        let before = kept_files();
+        store.delete_log_entry(second.id.clone()).unwrap();
+        assert_eq!((of_second().len(), kept_files()), (0, before - 2));
+        let entry =
+            store.task_history(task.id.clone()).unwrap().into_iter().find(|entry| entry.field == "log").unwrap();
+        assert_eq!((entry.old_value.as_str(), entry.new_value.as_str()), ("Entry by codex", ""));
+        assert!(store.restore_change(format!("t{}", entry.seq)).is_err());
+        assert!(store.delete_log_entry(second.id).is_err());
+
+        store.delete_task(task.id.clone()).unwrap();
+        assert!(store.task_log(task.id).unwrap().is_empty());
+        assert_eq!(kept_files(), 0);
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_store_that_has_the_log_already_migrates_again_and_keeps_it() {
+        let root = std::env::temp_dir().join(format!("openboard-log-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("OpenBoard.sqlite").to_string_lossy().into_owned();
+        let store = ProjectStore::open(path.clone()).unwrap();
+        let project = store.create_project("Web".into()).unwrap();
+        let task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Task".into(), false).unwrap();
+        store.add_log_entry(task.id.clone(), "Kept".into(), Vec::new()).unwrap();
+        store.connection().pragma_update(None, "user_version", db::MIGRATIONS.len() as i64 - 1).unwrap();
+        drop(store);
+        let store = ProjectStore::open(path).unwrap();
+        assert_eq!(store.task_log(task.id).unwrap()[0].text, "Kept");
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();
     }

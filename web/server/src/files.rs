@@ -15,7 +15,7 @@ use tower_http::services::ServeFile;
 use crate::accounts::{User, invalid};
 use crate::api::{failure, reply};
 use crate::auth::Actor;
-use crate::{App, blocking};
+use crate::{App, blocking, tools};
 
 /// The core's limit (`MAX_ATTACHMENT_BYTES`), checked here too so a larger upload stops early.
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
@@ -28,10 +28,12 @@ const SHOWN: &[&str] =
 #[derive(Deserialize)]
 pub struct Upload {
     filename: String,
+    /// The entry of the task's log that the file belongs to.
+    log: Option<String>,
 }
 
 /// `POST /api/tasks/WEB-12/attachments?filename=notes.pdf` with the file as the body. Takes a task's
-/// own id too.
+/// own id too. With `&log=ENTRY`, the file goes to that entry of the task's log.
 pub async fn upload(
     State(app): State<App>,
     Extension(me): Extension<User>,
@@ -45,13 +47,31 @@ pub async fn upload(
         // Before the file, so nobody fills the disk for a task that isn't theirs.
         let task_id = blocking({
             let app = app.clone();
-            move || app.access(&me)?.task_id(&task)
+            let log = upload.log.clone();
+            move || {
+                let task_id = app.access(&me)?.task_id(&task)?;
+                if let Some(id) = log {
+                    let entry = app.store.task_log(task_id.clone())?.into_iter().find(|entry| entry.id == id);
+                    let entry = entry.ok_or(CoreError::NotFound { id })?;
+                    // An entry is one person's word, so nobody else's files go into it.
+                    if !tools::wrote(&me, &entry.actor) {
+                        return Err(invalid(
+                            "Only who wrote a log entry can add files to it. Add an entry of your own.",
+                        ));
+                    }
+                }
+                Ok(task_id)
+            }
         })
         .await??;
         receive(body, &temporary).await?;
         let source = temporary.to_string_lossy().into_owned();
         blocking(move || {
-            let attachment = app.store_for(&actor)?.add_attachment(task_id, source, Some(upload.filename))?;
+            let store = app.store_for(&actor)?;
+            let attachment = match upload.log {
+                Some(entry) => store.add_log_file(entry, source, Some(upload.filename))?,
+                None => store.add_attachment(task_id, source, Some(upload.filename))?,
+            };
             app.changed();
             Ok(attachment)
         })

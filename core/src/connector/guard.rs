@@ -12,11 +12,10 @@ use crate::error::CoreError;
 fn needs(tool: &str) -> Option<Permission> {
     Some(match tool {
         "list_projects" | "list_tasks" | "get_task" | "search_tasks" | "get_history" | "list_connections"
-        | "list_attachments" | "export_data" => Permission::Read,
+        | "list_attachments" | "get_log" | "export_data" => Permission::Read,
         "create_task" | "create_tasks" | "update_task" | "claim_task" | "release_task" | "archive_task"
-        | "restore_task" | "link_task" | "unlink_task" | "add_attachment" | "remove_attachment" | "restore_change" => {
-            Permission::WriteTasks
-        }
+        | "restore_task" | "link_task" | "unlink_task" | "add_attachment" | "remove_attachment" | "add_log"
+        | "restore_change" => Permission::WriteTasks,
         "connect_task" | "set_connection_state" | "disconnect_task" => Permission::Links,
         "create_project" | "update_project" | "create_lane" | "update_lane" | "create_label" | "update_label"
         | "create_module" | "update_module" => Permission::Create,
@@ -104,6 +103,8 @@ mod tests {
         assert!(check_changes(&manifest, "sync").is_err());
         assert!(check_apply(&manifest).is_err());
         check_tool(&manifest, "list_attachments", &json!({})).unwrap();
+        check_tool(&manifest, "get_log", &json!({})).unwrap();
+        assert!(check_tool(&manifest, "add_log", &json!({})).is_err());
         let add_err = check_tool(&manifest, "add_attachment", &json!({})).unwrap_err().to_string();
         assert_eq!(
             add_err,
@@ -122,6 +123,7 @@ mod tests {
         value["permissions"] = json!(["write-tasks"]);
         let writer = Manifest::parse(&value.to_string()).unwrap();
         check_tool(&writer, "add_attachment", &json!({})).unwrap();
+        check_tool(&writer, "add_log", &json!({})).unwrap();
         check_tool(&writer, "remove_attachment", &json!({})).unwrap();
     }
 }

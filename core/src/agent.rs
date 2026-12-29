@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::error::CoreError;
 use crate::model::{
-    AgentSession, Attachment, ItemLink, Lane, LinkKind, Module, OutsideLink, Priority, Project, TaskItem, TaskKind,
-    TaskLabel, TaskStatus, normalize_agent,
+    AgentSession, Attachment, ItemLink, Lane, LinkKind, LogEntry, Module, OutsideLink, Priority, Project, TaskItem,
+    TaskKind, TaskLabel, TaskStatus, normalize_agent,
 };
 use crate::store::ProjectStore;
 use crate::transfer::ImportMode;
@@ -328,6 +328,36 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "add_log",
+        description: "Add a comment to a work item's log, for whoever follows the work: what you did and found, what you decided and why, what blocks you. Attach evidence (a screenshot, a report, a diff) with files. Entries are kept as written: to correct one, add another. No claim needed.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task id, like WEB-12" },
+                    "text": { "type": "string", "description": "Markdown, up to 20,000 characters. Put longer output in a file" },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Paths of files on your machine to attach, up to 100 MB each" }
+                },
+                "required": ["id", "text"]
+            })
+        },
+    },
+    Tool {
+        name: "get_log",
+        description: "Read a work item's log, newest first, with each entry's files. `total` counts every entry. `actor` keeps one author's.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task id, like WEB-12" },
+                    "actor": { "type": "string", "description": "Only entries by this author, named as in the log" },
+                    "limit": { "type": "integer", "description": "Most entries to return (default 20)" }
+                },
+                "required": ["id"]
+            })
+        },
+    },
+    Tool {
         name: "get_history",
         description: "History of a work item (WEB-12) or of a project's lanes, labels, modules, and pins (WEB), newest first. Each entry has a `change` id for restore_change. `actor` keeps one actor's entries.",
         schema: || json!({"type":"object", "properties":{"id":{"type":"string"}, "actor":{"type":"string"}}, "required":["id"]}),
@@ -453,6 +483,8 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "list_attachments" => list_attachments(store, &args),
         "add_attachment" => add_attachment(store, &args),
         "remove_attachment" => remove_attachment(store, &args),
+        "add_log" => add_log(store, &args),
+        "get_log" => get_log(store, &args),
         "import_file" => import_file(store, &args),
         "get_history" => get_history(store, &args),
         // Connector links are on the command only until connectors get permissions; agents see
@@ -951,6 +983,9 @@ fn list_tasks(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     Ok(json!(listed))
 }
 
+/// How many log entries `get_task` shows: enough to pick the work up, without the whole story.
+const RECENT_LOG: usize = 10;
+
 fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let (context, task) = find_task(store, &args.required("id")?)?;
     let mut value = context.task_json(&task, true);
@@ -970,9 +1005,15 @@ fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
                 .collect::<Vec<_>>()
         );
     }
-    let attachments = store.attachments(task.id.clone())?;
+    // A log entry's files show with it, so what's here is the item's own.
+    let (log_files, attachments): (Vec<_>, Vec<_>) =
+        store.attachments(task.id.clone())?.into_iter().partition(|attachment| attachment.log_id.is_some());
     value["attachments"] =
         json!(attachments.iter().map(|attachment| format_attachment_json(store, attachment)).collect::<Vec<_>>());
+    let log = store.task_log(task.id.clone())?;
+    value["log_total"] = json!(log.len());
+    value["log"] =
+        json!(log.iter().take(RECENT_LOG).map(|entry| log_entry_json(store, entry, &log_files)).collect::<Vec<_>>());
     value["history"] = json!(task_history(store, &task, None)?);
     Ok(value)
 }
@@ -1500,7 +1541,7 @@ fn unlink_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
 fn format_attachment_json(store: &ProjectStore, attachment: &Attachment) -> Value {
     let path = store.attachment_path(attachment.id.clone()).ok();
     let exists = path.as_deref().is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|meta| meta.is_file()));
-    json!({
+    let mut value = json!({
         "id": attachment.id,
         "filename": attachment.filename,
         "mime_type": attachment.mime_type,
@@ -1508,7 +1549,56 @@ fn format_attachment_json(store: &ProjectStore, attachment: &Attachment) -> Valu
         "created_at": attachment.created_at,
         "path": path,
         "exists": exists,
+    });
+    if let Some(entry) = &attachment.log_id {
+        value["log_entry"] = json!(entry);
+    }
+    value
+}
+
+/// One log entry as agents see it. `files` are the item's; its own are picked out.
+fn log_entry_json(store: &ProjectStore, entry: &LogEntry, files: &[Attachment]) -> Value {
+    let files = files.iter().filter(|file| file.log_id.as_ref() == Some(&entry.id));
+    json!({
+        "id": entry.id,
+        "at": entry.created_at,
+        "actor": entry.actor,
+        "text": entry.text,
+        "files": files.map(|file| format_attachment_json(store, file)).collect::<Vec<_>>(),
     })
+}
+
+fn add_log(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let (context, task) = find_task(store, &args.required("id")?)?;
+    let files = match args.0.get("files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(paths)) => paths
+            .iter()
+            .map(|path| path.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| CoreError::invalid("'files' takes a list of paths."))?,
+        // Not split at commas, as other lists are: a path can have one.
+        Some(Value::String(path)) => vec![path.clone()],
+        Some(_) => return Err(CoreError::invalid("'files' takes a list of paths.")),
+    };
+    let entry = store.add_log_entry(task.id.clone(), args.required("text")?, files)?;
+    let mut value = log_entry_json(store, &entry, &store.attachments(task.id)?);
+    value["task"] = json!(format!("{}-{}", context.project.key, task.number));
+    Ok(value)
+}
+
+fn get_log(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let (context, task) = find_task(store, &args.required("id")?)?;
+    let actor = args.text("actor").filter(|actor| !actor.is_empty());
+    let limit = args.0.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+    let log = store.task_log(task.id.clone())?;
+    let files = store.attachments(task.id)?;
+    let shown = log.iter().filter(|entry| actor.as_deref().is_none_or(|actor| entry.actor == actor)).take(limit);
+    Ok(json!({
+        "id": format!("{}-{}", context.project.key, task.number),
+        "total": log.len(),
+        "log": shown.map(|entry| log_entry_json(store, entry, &files)).collect::<Vec<_>>(),
+    }))
 }
 
 fn list_attachments(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
@@ -1533,8 +1623,15 @@ fn remove_attachment(store: &ProjectStore, args: &Args) -> Result<Value, CoreErr
     let (_, task) = find_task(store, &args.required("id")?)?;
     let attachment_id = args.required("attachment_id")?;
     let attachments = store.attachments(task.id)?;
-    if !attachments.iter().any(|attachment| attachment.id == attachment_id) {
-        return Err(CoreError::not_found(&attachment_id));
+    let attachment = attachments
+        .iter()
+        .find(|attachment| attachment.id == attachment_id)
+        .ok_or_else(|| CoreError::not_found(&attachment_id))?;
+    if attachment.log_id.is_some() {
+        return Err(CoreError::invalid(format!(
+            "'{}' is part of a log entry, and entries are kept as written. A person can delete the entry in the app.",
+            attachment.filename
+        )));
     }
     store.remove_attachment(attachment_id.clone())?;
     Ok(json!({ "detached": attachment_id }))
@@ -1729,9 +1826,10 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
                         "label" => "labels".to_string(),
                         "add_label" => "add_labels".to_string(),
                         "remove_label" => "remove_labels".to_string(),
+                        "file" if command == "log" => "files".to_string(),
                         _ => key,
                     };
-                    if key == "set" || key == "unset" {
+                    if key == "set" || key == "unset" || key == "files" {
                         let list = options.entry(key).or_insert_with(|| json!([]));
                         if let Some(items) = list.as_array_mut() {
                             items.push(json!(value));
@@ -1942,6 +2040,17 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("id".into(), json!(positional[0]));
             options.insert("attachment_id".into(), json!(positional[1]));
             "remove_attachment"
+        }
+        "log" => {
+            need(2, "log <ID> <TEXT> [--file PATH]…")?;
+            options.insert("id".into(), json!(positional[0]));
+            options.insert("text".into(), json!(positional[1..].join(" ")));
+            "add_log"
+        }
+        "logs" => {
+            exactly(1, "logs <ID> [--actor NAME] [--limit N]")?;
+            options.insert("id".into(), json!(positional[0]));
+            "get_log"
         }
         "connect" => {
             exactly(3, "connect <ID> <CONNECTOR> <OUTSIDE_ID> [--url URL]")?;
@@ -2793,6 +2902,8 @@ mod tests {
                 "list_attachments",
                 "add_attachment",
                 "remove_attachment",
+                "add_log",
+                "get_log",
                 "get_history",
                 "restore_change"
             ]
@@ -3006,6 +3117,66 @@ mod tests {
         // CLI parses `openboard next WEB --label Bug`
         let parsed = parse_command(&["next".into(), "WEB".into(), "--label".into(), "Bug".into()]).unwrap();
         assert_eq!(parsed, Command::Tool("next_task", json!({ "project": "WEB", "label": "Bug" })));
+    }
+
+    #[test]
+    fn agents_log_their_work_and_read_it_back() {
+        let root = std::env::temp_dir().join(format!("openboard-log-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        // A comma in a path is part of it.
+        let shot = root.join("a, b.png").to_string_lossy().into_owned();
+        std::fs::write(&shot, b"png").unwrap();
+        let store = ProjectStore::open(root.join("store.sqlite").to_string_lossy().into_owned()).unwrap();
+        store.create_project("Web".into()).unwrap();
+        run(&store, "create_task", json!({ "project": "WEB", "title": "Fix it" })).unwrap();
+
+        let words = |words: &[&str]| parse_command(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            words(&["log", "WEB-1", "Chose", "X", "--file", &shot, "--file", "b.txt"]).unwrap(),
+            Command::Tool("add_log", json!({ "id": "WEB-1", "text": "Chose X", "files": [shot, "b.txt"] }))
+        );
+        assert_eq!(
+            words(&["logs", "WEB-1", "--actor", "claude", "--limit", "5"]).unwrap(),
+            Command::Tool("get_log", json!({ "id": "WEB-1", "actor": "claude", "limit": 5 }))
+        );
+        for bad in [&["log", "WEB-1"][..], &["logs"], &["logs", "WEB-1", "x"], &["log", "WEB-1", "x", "--file"]] {
+            assert!(words(bad).is_err(), "{bad:?}");
+        }
+
+        store.set_actor("claude");
+        let added = run(&store, "add_log", json!({ "id": "WEB-1", "text": "Chose X", "files": [shot] })).unwrap();
+        assert_eq!(
+            (&added["task"], &added["actor"], &added["text"]),
+            (&json!("WEB-1"), &json!("claude"), &json!("Chose X"))
+        );
+        assert_eq!((&added["files"][0]["filename"], &added["files"][0]["exists"]), (&json!("a, b.png"), &json!(true)));
+        for bad in [json!([1]), json!(7), json!(["/nowhere/x"])] {
+            assert!(run(&store, "add_log", json!({ "id": "WEB-1", "text": "x", "files": bad })).is_err());
+        }
+        store.set_actor("codex");
+        for n in 0..11 {
+            run(&store, "add_log", json!({ "id": "WEB-1", "text": format!("Step {n}") })).unwrap();
+        }
+
+        let log = run(&store, "get_log", json!({ "id": "WEB-1", "limit": 2 })).unwrap();
+        assert_eq!((&log["total"], log["log"].as_array().unwrap().len()), (&json!(12), 2));
+        assert_eq!(log["log"][0]["text"], "Step 10");
+        let log = run(&store, "get_log", json!({ "id": "WEB-1", "actor": "claude" })).unwrap();
+        assert_eq!((log["log"].as_array().unwrap().len(), &log["log"][0]["id"]), (1, &added["id"]));
+
+        // The item shows the latest of it, and a log's file only there.
+        let own = run(&store, "add_attachment", json!({ "id": "WEB-1", "path": shot })).unwrap();
+        let task = run(&store, "get_task", json!({ "id": "WEB-1" })).unwrap();
+        assert_eq!((&task["log_total"], task["log"].as_array().unwrap().len()), (&json!(12), 10));
+        assert_eq!((task["attachments"].as_array().unwrap().len(), &task["attachments"][0]["id"]), (1, &own["id"]));
+
+        // Entries stay as written: an agent can't take a file out of one.
+        let file = &added["files"][0]["id"];
+        let error = run(&store, "remove_attachment", json!({ "id": "WEB-1", "attachment_id": file })).unwrap_err();
+        assert!(error.to_string().contains("part of a log entry"), "{error}");
+        assert!(run(&store, "delete_log_entry", json!({ "id": added["id"] })).is_err());
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
