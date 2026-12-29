@@ -1,5 +1,5 @@
 // Project icons: each SF Symbol name the Mac app stores, drawn as the matching Phosphor icon (fill
-// weight, MIT, phosphoricons.com) on a 256 grid. The same data as linux/src/icons.rs.
+// weight, MIT, phosphoricons.com) on a 256 grid.
 
 /** How many, from the start, the icon picker shows. */
 export const PICKER = 111;
